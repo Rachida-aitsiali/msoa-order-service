@@ -98,10 +98,8 @@ def check_stock(items):
     if STANDALONE or not USE_GRPC:
         return
     import inventory_grpc  # import ici : le mode autonome marche sans gRPC
-    for it in items:
-        available, _ = inventory_grpc.check_availability(it["productId"], it["quantity"])
-        if not available:
-            raise ValueError(f"Insufficient stock for product {it['productId']}.")
+    if not inventory_grpc.check_availability(items):
+        raise ValueError("Insufficient stock.")
 
 
 def reserve_stock(items):
