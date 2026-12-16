@@ -1,0 +1,45 @@
+# 2a : apps/v1 + Deployment = la ressource qui garde le nombre voulu de copies
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  # 2b : nom unique du Deployment
+  name: orders-service
+  labels:
+    app: orders-service
+spec:
+  # 2c : trois copies (Pods) du service
+  replicas: 3
+  # 2d : le Deployment gere les Pods qui portent cette etiquette
+  selector:
+    matchLabels:
+      app: orders-service
+  template:
+    metadata:
+      labels:
+        app: orders-service
+    spec:
+      containers:
+        # 2e : nom, image Docker Hub du Lab 6 et port d'ecoute
+        - name: orders-service
+          image: rachidaaitsiali/orders-service:1.0
+          ports:
+            - containerPort: 8084
+          # 2f : variables d'environnement (mode autonome)
+          env:
+            - name: STANDALONE
+              value: "1"
+          # 2g : ressources (a ajuster apres mesure avec docker stats)
+          resources:
+            requests:
+              cpu: "100m"
+              memory: "64Mi"
+            limits:
+              cpu: "250m"
+              memory: "256Mi"
+          # Le pod ne recoit du trafic que lorsque /health repond
+          readinessProbe:
+            httpGet:
+              path: /health
+              port: 8084
+            initialDelaySeconds: 3
+            periodSeconds: 5

@@ -1,0 +1,16 @@
+# 3a : v1 + Service = une adresse reseau stable devant les Pods
+apiVersion: v1
+kind: Service
+metadata:
+  # 3b : nom unique du Service
+  name: orders-service
+spec:
+  # 3e : ClusterIP = accessible seulement a l'interieur du cluster
+  type: ClusterIP
+  # 3c : le Service envoie le trafic aux Pods portant cette etiquette
+  selector:
+    app: orders-service
+  ports:
+    # 3d : port du Service et port d'ecoute du conteneur
+    - port: 8084
+      targetPort: 8084
