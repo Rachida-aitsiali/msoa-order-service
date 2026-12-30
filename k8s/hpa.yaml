@@ -1,0 +1,26 @@
+# Lab 9 - Autoscaling horizontal (HPA) du service Order
+apiVersion: autoscaling/v2
+kind: HorizontalPodAutoscaler
+metadata:
+  name: orders-service-hpa
+spec:
+  # le Deployment a surveiller et a redimensionner
+  scaleTargetRef:
+    apiVersion: apps/v1
+    kind: Deployment
+    name: orders-service
+  # entre 1 et 6 Pods (valeurs de l'enonce)
+  minReplicas: 1
+  maxReplicas: 6
+  metrics:
+    - type: Resource
+      resource:
+        name: cpu
+        target:
+          type: Utilization
+          # cible : 70 % de la requete CPU (70 % de 200m = 140m par Pod)
+          averageUtilization: 70
+  behavior:
+    scaleDown:
+      # par defaut Kubernetes attend 300 s avant de reduire ; 60 s pour que la demo soit plus rapide
+      stabilizationWindowSeconds: 60
