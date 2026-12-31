@@ -1,15 +1,15 @@
-# 2a : apps/v1 + Deployment = la ressource qui garde le nombre voulu de copies
+# Deployment du service Order (Lab 6 -> Lab 9)
+# Les valeurs marquees "A VERIFIER" doivent etre confirmees dans les contrats Auth/Shipping
+# du depot collectif. Aucun mot de passe ni cle n'est ecrit ici : tout vient de Secrets.
 apiVersion: apps/v1
 kind: Deployment
 metadata:
-  # 2b : nom unique du Deployment
   name: orders-service
   labels:
     app: orders-service
 spec:
-  # 2c : trois copies (Pods) du service
-  replicas: 3
-  # 2d : le Deployment gere les Pods qui portent cette etiquette
+  # Pas de "replicas" : le HorizontalPodAutoscaler (hpa.yaml) gere de 1 a 6 Pods.
+  # Si tu n'appliques pas le HPA, ajoute "replicas: 3" ici.
   selector:
     matchLabels:
       app: orders-service
@@ -19,27 +19,85 @@ spec:
         app: orders-service
     spec:
       containers:
-        # 2e : nom, image Docker Hub du Lab 6 et port d'ecoute
         - name: orders-service
-          image: rachidaaitsiali/orders-service:1.0
+          # nouvelle image (client mTLS + attente de PostgreSQL)
+          image: rachidaaitsiali/orders-service:2.1
           ports:
             - containerPort: 8084
-          # 2f : variables d'environnement (mode autonome)
           env:
+            # 1 = service autonome (pas d'appel aux autres services)
+            # 0 = appelle Catalog, Inventory et Shipping (mode d'integration)
             - name: STANDALONE
               value: "1"
-          # 2g : ressources (a ajuster apres mesure avec docker stats)
+            - name: FLASK_DEBUG
+              value: "0"
+
+            # --- PostgreSQL (base orders_db) ---
+            # URL complete dans un Secret : postgresql://USER:MOT_DE_PASSE@SERVICE_POSTGRES:5432/orders_db
+            - name: DATABASE_URL
+              valueFrom:
+                secretKeyRef:
+                  name: orders-db-secret
+                  key: DATABASE_URL
+
+            # --- Jetons des utilisateurs (emis par Auth) ---
+            # A VERIFIER : valeur et format selon le contrat Auth
+            - name: JWT_SECRET
+              valueFrom:
+                secretKeyRef:
+                  name: order-user-jwt
+                  key: JWT_SECRET
+
+            # --- Secret JWT technique Order -> Shipping (Secret du chef) ---
+            - name: ORDER_SERVICE_JWT_SECRET
+              valueFrom:
+                secretKeyRef:
+                  name: order-shipping-jwt-secret
+                  key: ORDER_SERVICE_JWT_SECRET   # A VERIFIER : nom exact de la cle dans le Secret
+                  optional: true
+
+            # --- Shipping en HTTPS avec certificat client (mTLS) ---
+            - name: SHIPPING_MTLS_URL
+              value: "https://shipping-service:8443"   # A VERIFIER : nom du Service et port
+            - name: SHIPPING_CLIENT_CERT
+              value: /etc/order-mtls/tls.crt
+            - name: SHIPPING_CLIENT_KEY
+              value: /etc/order-mtls/tls.key
+            - name: SHIPPING_CA_CERT
+              value: /etc/order-mtls/ca.crt
+
+          volumeMounts:
+            - name: order-mtls
+              mountPath: /etc/order-mtls
+              readOnly: true
+
+          # 200m = la valeur utilisee par le HPA (70 % de 200m = 140m par Pod)
           resources:
             requests:
-              cpu: "100m"
-              memory: "64Mi"
+              cpu: "200m"
+              memory: "128Mi"
             limits:
-              cpu: "250m"
+              cpu: "500m"
               memory: "256Mi"
-          # Le pod ne recoit du trafic que lorsque /health repond
+
+          # Le Pod ne recoit du trafic que lorsque /health repond
           readinessProbe:
             httpGet:
               path: /health
               port: 8084
-            initialDelaySeconds: 3
+            initialDelaySeconds: 5
             periodSeconds: 5
+          # Redemarre le conteneur s'il ne repond plus
+          livenessProbe:
+            httpGet:
+              path: /health
+              port: 8084
+            initialDelaySeconds: 20
+            periodSeconds: 10
+
+      volumes:
+        # Certificat client d'Order (CN=order-service), cle et CA fournis par le chef
+        - name: order-mtls
+          secret:
+            secretName: order-service-mtls   # A VERIFIER : nom du Secret des certificats
+            optional: true
