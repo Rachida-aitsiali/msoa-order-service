@@ -1,5 +1,6 @@
 import os
 import threading
+import time
 import uuid
 from datetime import datetime, timezone
 
@@ -11,6 +12,8 @@ from flask_cors import CORS
 
 # Lab 9 : verification des jetons JWT (fichier auth_jwt.py, a cote de app.py)
 from auth_jwt import admin_required, jwt_required, owns
+# Lab 9 : appels vers Shipping en HTTPS avec certificat client (mTLS) + JWT technique
+from shipping_client import ShippingError, get_shipment_status as shipping_status
 from psycopg2.pool import ThreadedConnectionPool
 
 app = Flask(__name__)
@@ -118,15 +121,23 @@ def get_db():
     return Db()
 
 
-def init_db_if_missing():
-    """Cree les tables a partir de schema_pg.sql si elles n'existent pas (CREATE IF NOT EXISTS)."""
-    db = get_db()
-    try:
-        with db:
-            with open(os.path.join(HERE, "schema_pg.sql"), encoding="utf-8") as f:
-                db.execute(f.read())
-    finally:
-        db.close()
+def init_db_if_missing(retries=30, delay=2):
+    """Cree les tables a partir de schema_pg.sql si elles n'existent pas (CREATE IF NOT EXISTS).
+    Au demarrage d'un pod, PostgreSQL peut ne pas etre pret : on reessaie quelques fois."""
+    for attempt in range(1, retries + 1):
+        try:
+            db = get_db()
+            try:
+                with db:
+                    with open(os.path.join(HERE, "schema_pg.sql"), encoding="utf-8") as f:
+                        db.execute(f.read())
+            finally:
+                db.close()
+            return
+        except psycopg2.OperationalError as exc:
+            print(f"PostgreSQL pas pret ({attempt}/{retries}) : {exc}")
+            time.sleep(delay)
+    raise SystemExit("PostgreSQL injoignable : abandon.")
 
 
 def error(message, status):
@@ -224,14 +235,13 @@ def release_stock(items):
 
 
 def get_shipment_status(order_id):
-    """Shipping : GET /api/shipments/order/{orderId} (REST)"""
+    """Shipping : GET /api/shipments/order/{orderId} en HTTPS (mTLS + JWT technique).
+    Retourne le statut (chaine) ou None. Leve ShippingError si la securite refuse
+    ou si Shipping est injoignable (voir shipping_client.py)."""
     if STANDALONE:
         return None
-    r = requests.get(f"{SHIPPING_URL}/api/shipments/order/{order_id}", timeout=5)
-    if r.status_code == 404:
-        return None
-    r.raise_for_status()
-    return r.json().get("status")
+    data = shipping_status(order_id)
+    return data.get("status") if data else None
 
 
 # ---- Routes ----
@@ -403,7 +413,7 @@ def cancel_order(order_id):
                     return error("Cannot cancel an order that has already been shipped.", 400)
                 release_stock([{"productId": i["productId"], "quantity": i["quantity"]}
                                for i in order["items"]])
-            except requests.RequestException:
+            except (requests.RequestException, ShippingError):
                 return error("A dependent service is unavailable.", 503)
             db.execute("UPDATE orders SET status = 'CANCELLED' WHERE id = %s", (order_id,))
         order = load_order(db, order_id)
