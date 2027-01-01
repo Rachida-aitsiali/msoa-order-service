@@ -216,21 +216,59 @@ def check_stock(items):
         raise ValueError("Insufficient stock.")
 
 
-def reserve_stock(items):
-    """Inventory : POST /api/inventory/reserve (REST)"""
+# Reglages du contrat Inventory : meme orderId + meme panier = rejeu sans effet,
+# donc on peut reessayer sans risque (quelques fois seulement, avec une petite attente).
+INVENTORY_RETRIES = int(os.getenv("INVENTORY_RETRIES", "3"))
+INVENTORY_BACKOFF = float(os.getenv("INVENTORY_BACKOFF", "0.3"))
+INVENTORY_RETRY_CODES = ("RESERVATION_RETRY", "RELEASE_RETRY")
+
+
+def _error_code(r):
+    try:
+        return r.json().get("code")
+    except (ValueError, AttributeError):
+        return None
+
+
+def _inventory_post(path, order_id, items):
+    """POST {orderId, items} vers Inventory, avec le MEME orderId a chaque tentative.
+    On reessaie (attente croissante) si Inventory est injoignable, repond 5xx
+    ou demande un nouvel essai (codes RESERVATION_RETRY / RELEASE_RETRY)."""
+    payload = {"orderId": order_id, "items": items}
+    last = None
+    for attempt in range(1, INVENTORY_RETRIES + 1):
+        try:
+            r = requests.post(f"{INVENTORY_URL}{path}", json=payload, timeout=5)
+        except requests.RequestException as exc:
+            last = exc
+        else:
+            if r.status_code < 500 and _error_code(r) not in INVENTORY_RETRY_CODES:
+                return r
+            last = requests.HTTPError(f"Inventory answered {r.status_code}", response=r)
+        if attempt < INVENTORY_RETRIES:
+            time.sleep(INVENTORY_BACKOFF * attempt)
+    raise last
+
+
+def reserve_stock(order_id, items):
+    """Inventory : POST /api/inventory/reserve  {orderId, items}  (REST)"""
     if STANDALONE:
         return
-    r = requests.post(f"{INVENTORY_URL}/api/inventory/reserve", json={"items": items}, timeout=5)
+    r = _inventory_post("/api/inventory/reserve", order_id, items)
     if 400 <= r.status_code < 500:
         raise ValueError(_error_message(r, "Insufficient stock."))
     r.raise_for_status()
 
 
-def release_stock(items):
-    """Inventory : POST /api/inventory/release (REST, compensation)"""
+def release_stock(order_id, items):
+    """Inventory : POST /api/inventory/release  {orderId, items}  (annulation, compensation).
+    404 = rien n'est reserve pour cet orderId (ex. commande creee en mode autonome) :
+    il n'y a rien a rendre, l'annulation peut continuer."""
     if STANDALONE:
         return
-    r = requests.post(f"{INVENTORY_URL}/api/inventory/release", json={"items": items}, timeout=5)
+    r = _inventory_post("/api/inventory/release", order_id, items)
+    if r.status_code == 404:
+        return
     r.raise_for_status()
 
 
@@ -325,23 +363,25 @@ def create_order():
 
     # 2) Disponibilite par gRPC, puis reservation du stock (Inventory)
     #    Si refus, aucune commande n'est creee
+    #    L'identifiant de commande est cree AVANT la reservation : Inventory le garde
+    #    pour les nouvelles tentatives, la compensation et l'annulation.
+    order_id = str(uuid.uuid4())
     stock_items = [{"productId": i["productId"], "quantity": i["quantity"]} for i in items]
     try:
         check_stock(stock_items)
-        reserve_stock(stock_items)
+        reserve_stock(order_id, stock_items)
     except ValueError as e:
         return error(str(e), 409)
     except (requests.RequestException, ConnectionError):
         return error("Inventory service unavailable.", 503)
 
     # 3) Enregistrement de la commande : une seule transaction PostgreSQL
-    order_id = str(uuid.uuid4())
     total = round(sum(i["price"] * i["quantity"] for i in items), 2)
     created_at = datetime.now(timezone.utc).isoformat()
     try:
         db = get_db()
     except psycopg2.Error:
-        _compensate(stock_items)
+        _compensate(order_id, stock_items)
         return error("Could not save the order.", 500)
     try:
         with db:
@@ -360,15 +400,15 @@ def create_order():
         order = load_order(db, order_id)
     except psycopg2.Error:
         db.close()
-        _compensate(stock_items)  # compensation : on rend le stock
+        _compensate(order_id, stock_items)  # compensation : on rend le stock
         return error("Could not save the order.", 500)
     db.close()
     return jsonify(order), 201
 
 
-def _compensate(stock_items):
+def _compensate(order_id, stock_items):
     try:
-        release_stock(stock_items)
+        release_stock(order_id, stock_items)
     except requests.RequestException:
         pass
 
@@ -411,8 +451,8 @@ def cancel_order(order_id):
                 shipment = get_shipment_status(order_id)
                 if shipment and shipment not in ("PREPARING", "CANCELLED"):
                     return error("Cannot cancel an order that has already been shipped.", 400)
-                release_stock([{"productId": i["productId"], "quantity": i["quantity"]}
-                               for i in order["items"]])
+                release_stock(order_id, [{"productId": i["productId"], "quantity": i["quantity"]}
+                                        for i in order["items"]])
             except (requests.RequestException, ShippingError):
                 return error("A dependent service is unavailable.", 503)
             db.execute("UPDATE orders SET status = 'CANCELLED' WHERE id = %s", (order_id,))
